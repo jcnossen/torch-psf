@@ -25,7 +25,7 @@ from torch_psf.fit import solve_linear_grad, readnoise_variance
 def fit_tracks(tracks, vectorial, readnoise_e=1.0, zmax_um=0.2, iters=600, warmup=100, focus_um=0.0, blur='none',
                groups=None, ngroups=1, group_psf_kwargs=None, extra_params=(), batch=2000, lr_xyz=0.03,
                lr_focus=0.005, lr_zernike=0.002, lr_blur=0.003, lr_extra=0.003, fix_zernike=False, fix_focus=False,
-               log=None, stop=None, pixel_integration=None, zstarts=None):
+               log=None, stop=None, pixel_integration=None, zstarts=None, z_init_um=None, likelihood='gaussian'):
     """tracks: Tracks (rois [B, T, R, R] in photons, mask, xy_init). vectorial: starting VectorialPSF (copied;
     roisize = R). readnoise_e: read noise (e- rms): a scalar, or per pixel of every sample [B, R, R] (an sCMOS
     read-noise map cut at each sample's crop; the variance model is then mu + rn^2 per pixel). zmax_um: emitter heights 0..zmax_um. focus_um: starting
@@ -35,12 +35,17 @@ def fit_tracks(tracks, vectorial, readnoise_e=1.0, zmax_um=0.2, iters=600, warmu
     PSF hook (module docstring). fix_zernike / fix_focus: hold the Zernikes / the focus at their starting values.
     pixel_integration: the pixel integration of the fitted model (VectorialPSF.pixel_integration: 'midpoint' = the midpoint
     rule with the model's oversample, 'exact' = the exact pixel integral, 'gauss_legendre'); None = that
-    of `vectorial`. The returned psf keeps it. zstarts: None = every sample starts at zmax_um / 2; an int n > 1 = each
+    of `vectorial`. The returned psf keeps it. zstarts: None = every sample starts at z_init_um (or zmax_um / 2); an int n > 1 = each
     sample starts at the best of n heights ((k + 0.5) zmax_um / n, lowest NLL under the starting PSF; for astigmatic
-    data with samples on both sides of the focus).
+    data with samples on both sides of the focus). z_init_um: optional starting height inside (0, zmax_um) when zstarts
+    is None (e.g. 0.02 um for coverslip-bound nanorulers to avoid stalling near z -> 0). likelihood: 'gaussian' (legacy
+    Gaussian approx 0.5 (d-mu)^2/v + 0.5 log(2 pi v)) or 'poisson' (shifted-Poisson NLL v - (d+rn^2)_+ log v, which has
+    zero score bias under overdispersion and matches solve_linear_grad's Fisher weights).
     Returns dict(psf, report, history, ...): psf = fitted VectorialPSF (focus_um = fitted focus, blur set if fitted); report: resid_var
     (variance of the normalized residuals, 1 for a perfect model), nll_per_px, focus_um; data: xy [B, 2] px rel. to
     the ROI centre, z [B] um, I [B, T] photons, bg [B, ngroups]."""
+    if likelihood not in ('gaussian', 'poisson'):
+        raise ValueError(f"likelihood: 'gaussian' | 'poisson', not {likelihood!r}")
     dev = tracks.rois.device
     B, T, R = tracks.rois.shape[0], tracks.rois.shape[1], tracks.rois.shape[-1]
     c = (R - 1) / 2
@@ -49,7 +54,13 @@ def fit_tracks(tracks, vectorial, readnoise_e=1.0, zmax_um=0.2, iters=600, warmu
     focus = torch.tensor(float(focus_um), device=dev, requires_grad=True)
     rn2, pix = readnoise_variance(readnoise_e, B, R, dev)
     xy = (tracks.xy_init.float() - c).clone().requires_grad_(True)
-    zr = torch.zeros(B, device=dev, requires_grad=True)
+    if z_init_um is not None:
+        if not (0.0 < float(z_init_um) < float(zmax_um)):
+            raise ValueError(f'z_init_um={z_init_um} must lie strictly inside (0, zmax_um={zmax_um})')
+        zf = float(z_init_um) / float(zmax_um)
+        zr = torch.full((B,), math.log(zf / (1.0 - zf)), device=dev, requires_grad=True)
+    else:
+        zr = torch.zeros(B, device=dev, requires_grad=True)
     BL = None
     if blur == 'line':
         BL = torch.tensor([0.05, 0.0], device=dev, requires_grad=True)   # start off zero (the gradient of v v^T vanishes there)
@@ -97,8 +108,12 @@ def fit_tracks(tracks, vectorial, readnoise_e=1.0, zmax_um=0.2, iters=600, warmu
             I, bg = solve_linear_grad(psf.reshape(b, -1), data.reshape(b, T, -1), mask[sl], g_, r2, ngroups)
             mu = I[..., None, None] * psf[:, None]
         mu = (mu + torch.gather(bg, 1, g_)[..., None, None]).clamp(min=1e-3)
-        var = mu + (r2.reshape(b, 1, R, R) if pix else r2)
-        nll = 0.5 * (data - mu) ** 2 / var + 0.5 * torch.log(2 * math.pi * var)
+        r2_im = r2.reshape(b, 1, R, R) if pix else r2
+        var = mu + r2_im
+        if likelihood == 'poisson':
+            nll = var - (data + r2_im).clamp(min=0.0) * torch.log(var)
+        else:
+            nll = 0.5 * (data - mu) ** 2 / var + 0.5 * torch.log(2 * math.pi * var)
         nll = torch.where(mask[sl][..., None, None], nll, torch.zeros_like(nll))
         if per_sample:
             return nll.sum((1, 2, 3))

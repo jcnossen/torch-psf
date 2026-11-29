@@ -7,7 +7,7 @@ def fit_tracks_spline(tracks, vectorial, readnoise_e=1.0, zmax_um=0.2, iters=600
                       blur='none', groups=None, ngroups=1, group_psf_kwargs=None, extra_params=(), batch=4000,
                       lr_xyz=0.03, lr_focus=0.005, lr_zernike=0.002, lr_blur=0.003, lr_extra=0.003, fix_zernike=False,
                       fix_focus=False, log=None, S=3, dz_um=0.01, xy_limit=None, final_exact=True, init_xy=None, init_z=None,
-                      init_blur=None, lr_final=1.0):
+                      init_blur=None, lr_final=1.0, likelihood='gaussian'):
     """estimation.fit_tracks with the samples rendered by the integrated cubic B-spline (SplinePSF, S knots / px,
     dz_um, point-density knots of the exact vectorial model, max error ~3e-5 of the peak at S = 3) instead of the
     vectorial model: per iteration the knots are built once per PSF group from the current Zernikes / focus / blur /
@@ -27,6 +27,8 @@ def fit_tracks_spline(tracks, vectorial, readnoise_e=1.0, zmax_um=0.2, iters=600
     the minimiser of the Gaussian NLL that is evaluated, so holding I / bg fixed would bias the fit."""
     import math, time
     from torch_psf.fit import solve_linear_grad, readnoise_variance
+    if likelihood not in ('gaussian', 'poisson'):
+        raise ValueError(f"likelihood: 'gaussian' | 'poisson', not {likelihood!r}")
     dev = tracks.rois.device
     B, T, R = tracks.rois.shape[0], tracks.rois.shape[1], tracks.rois.shape[-1]
     c = (R - 1) / 2
@@ -92,8 +94,12 @@ def fit_tracks_spline(tracks, vectorial, readnoise_e=1.0, zmax_um=0.2, iters=600
         psf = torch.gather(psf, 1, (g_ if ng > 1 else torch.zeros_like(g_))[..., None, None].expand(-1, -1, R, R))
         I, bg = solve_linear_grad(psf.reshape(b, T, -1), data.reshape(b, T, -1), mask[sl], g_, r2, ngroups)
         mu = (I[..., None, None] * psf + torch.gather(bg, 1, g_)[..., None, None]).clamp(min=1e-3)
-        var = mu + (r2.reshape(b, 1, R, R) if pix else r2)
-        nll = 0.5 * (data - mu) ** 2 / var + 0.5 * torch.log(2 * math.pi * var)
+        r2_im = r2.reshape(b, 1, R, R) if pix else r2
+        var = mu + r2_im
+        if likelihood == 'poisson':
+            nll = var - (data + r2_im).clamp(min=0.0) * torch.log(var)
+        else:
+            nll = 0.5 * (data - mu) ** 2 / var + 0.5 * torch.log(2 * math.pi * var)
         nll = torch.where(mask[sl][..., None, None], nll, torch.zeros_like(nll)).sum()
         return nll, I, bg, mu, var, data
 

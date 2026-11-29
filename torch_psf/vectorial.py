@@ -98,6 +98,20 @@ def photosel_tensor(gamma, e_inplane, eps=0.0, k_dir=None, ck=0.153):
     return (1 - gamma) * torch.eye(3, device=dev) / 3 + gamma * K
 
 
+def photosel_dipole(gamma_logit, zeta_logit, e_inplane):
+    """Unconstrained-logit photoselection tensor guaranteed PSD (M >= 0, tr(M) = 1) for gradient-based fitting:
+    gamma = sigmoid(gamma_logit) in (0, 1), zeta = sigmoid(zeta_logit) in (0, 1),
+    M = (1 - gamma) diag((1 - zeta)/2, (1 - zeta)/2, zeta) + gamma e e^T."""
+    dev = gamma_logit.device if torch.is_tensor(gamma_logit) else (zeta_logit.device if torch.is_tensor(zeta_logit) else None)
+    gam = torch.sigmoid(torch.as_tensor(gamma_logit, device=dev, dtype=torch.float32))
+    zeta = torch.sigmoid(torch.as_tensor(zeta_logit, device=dev, dtype=torch.float32))
+    e = torch.zeros(3, device=dev, dtype=gam.dtype)
+    ev = torch.as_tensor(e_inplane, device=dev, dtype=gam.dtype)
+    e[:2] = ev / ev.norm().clamp_min(1e-12)
+    base = torch.diag(torch.stack([(1.0 - zeta) / 2.0, (1.0 - zeta) / 2.0, zeta]))
+    return (1.0 - gam) * base + gam * (e[:, None] * e[None, :])
+
+
 class _Pupil(NamedTuple):
     """Emitter pupil and its Fourier transform on the requested image grid."""
     fields: torch.Tensor

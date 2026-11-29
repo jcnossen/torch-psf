@@ -91,7 +91,8 @@ def paired_nll(nll_a, nll_b):
 
 
 def heldout_tracks(tracks, psfs, readnoise_e=1.0, zmax_um=0.2, groups=None, ngroups=1, refit_psfs=None,
-                   z_starts_um=(0.02, 0.08, 0.15), iters=300, lr=0.03, batch=3000, pixel_integration=None):
+                   z_starts_um=(0.02, 0.08, 0.15), iters=300, lr=0.03, batch=3000, pixel_integration=None,
+                   likelihood='gaussian'):
     """Held-out NLL of a frozen PSF on track samples (the model of estimation.fit_tracks): per sample x, y and z
     (through a sigmoid on [0, zmax_um]) are refitted by Adam (lr, iters) from every start z in z_starts_um, with the
     per-frame intensities I [B, T] and the per-(sample, group) backgrounds solved in closed form (fit.solve_linear_grad; the x, y, z gradient goes through it)
@@ -111,6 +112,8 @@ def heldout_tracks(tracks, psfs, readnoise_e=1.0, zmax_um=0.2, groups=None, ngro
     Returns dict(nll [B], chi2 [B] (mean (d - mu)^2 / v per pixel of the sample's present frames), xy [B, 2] (px
     from the ROI centre), z [B] (um), I [B, T], bg [B, ngroups], nll_per_px (sum NLL / pixels), chi2_per_px (mean of
     chi2), n); arrays as numpy."""
+    if likelihood not in ('gaussian', 'poisson'):
+        raise ValueError(f"likelihood: 'gaussian' | 'poisson', not {likelihood!r}")
     assert all(0 < float(z0) < zmax_um for z0 in z_starts_um), f'z_starts_um {z_starts_um} must lie inside (0, zmax_um = {zmax_um})'
     rois, mask = tracks.rois, tracks.mask
     dev = rois.device
@@ -145,9 +148,14 @@ def heldout_tracks(tracks, psfs, readnoise_e=1.0, zmax_um=0.2, groups=None, ngro
             I, bg = solve_linear_grad(psf.reshape(b, T, -1), data.reshape(b, T, -1), m_, g_, r2, ng)
             mu = I[..., None, None] * psf
         mu = (mu + torch.gather(bg, 1, g_)[..., None, None]).clamp(min=1e-3)
-        var = mu + (r2.reshape(b, 1, R, R) if pix else r2)
+        r2_im = r2.reshape(b, 1, R, R) if pix else r2
+        var = mu + r2_im
         mk = m_[..., None, None]
-        nll = torch.where(mk, 0.5 * (data - mu) ** 2 / var + 0.5 * torch.log(2 * math.pi * var), torch.zeros_like(mu))
+        if likelihood == 'poisson':
+            raw_nll = var - (data + r2_im).clamp(min=0.0) * torch.log(var)
+        else:
+            raw_nll = 0.5 * (data - mu) ** 2 / var + 0.5 * torch.log(2 * math.pi * var)
+        nll = torch.where(mk, raw_nll, torch.zeros_like(mu))
         chi = torch.where(mk, (data - mu) ** 2 / var, torch.zeros_like(mu))
         npx = (m_.sum(1) * R * R).clamp_min(1)
         return nll.sum((1, 2, 3)), chi.sum((1, 2, 3)) / npx, I, bg
