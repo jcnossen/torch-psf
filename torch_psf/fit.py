@@ -187,7 +187,7 @@ def readnoise_variance(readnoise_e, B, R, device):
     return r ** 2, False
 
 
-def solve_linear_grad(psf, data, mask, group, rn2, ngroups=2, iters=3, I_min=0.0):
+def solve_linear_grad(psf, data, mask, group, rn2, ngroups=2, iters=3, I_min=0.0, bg_min=0.0):
     """Variable projection helper: closed-form (iteratively reweighted linear least squares) solution of the linear
     parameters of a track sample,
         mu[b, t, :] = I[b, t] psf[b, :] + bg[b, group[b, t]],
@@ -195,7 +195,8 @@ def solve_linear_grad(psf, data, mask, group, rn2, ngroups=2, iters=3, I_min=0.0
     1 / (mu + rn2) (Poisson + read noise).
 
     psf [B, P] (or [B, T, P]: per-frame PSF), data [B, T, P], mask [B, T] bool, group [B, T] long in [0, ngroups),
-    rn2: read-noise variance (e^2). Returns I [B, T], bg [B, ngroups].
+    rn2: read-noise variance (e^2), I_min / bg_min: lower clamps (None disables bg clamping; default 0.0 prevents
+    negative backgrounds on low-bg sCMOS frames from zeroing corner gradients). Returns I [B, T], bg [B, ngroups].
 
     Differentiable (solve_linear is the same without gradient). The solution is the Poisson-weighted IRLS estimate, not
     the minimiser of the Gaussian NLL that fit_tracks / heldout_tracks evaluate, so the envelope theorem does not hold:
@@ -221,7 +222,8 @@ def solve_linear_grad(psf, data, mask, group, rn2, ngroups=2, iters=3, I_min=0.0
         pad = torch.cat([1 - m, torch.zeros(B, ngroups, device=data.device)], 1)   # masked frames: trivial rows
         A = A + torch.diag_embed(pad)
         x = torch.linalg.solve(A, torch.cat([rhs_I, rhs_b], 1))
-        I = x[:, :T].clamp(min=I_min) * m; bg = x[:, T:]
+        I = x[:, :T].clamp(min=I_min) * m
+        bg = x[:, T:].clamp(min=bg_min) if bg_min is not None else x[:, T:]
         mu = I[..., None] * pf + (G * bg[:, None, :]).sum(-1, keepdim=True)
         w = m[..., None] / (mu.clamp(min=1e-3) + rn2)
     return I, bg
