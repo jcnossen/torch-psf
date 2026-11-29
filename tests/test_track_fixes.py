@@ -10,7 +10,7 @@ import torch
 
 from conftest import DEV
 from torch_psf import VectorialPSF
-from torch_psf.estimation import fit_tracks, heldout_tracks, paired_nll
+from torch_psf.estimation import fit_tracks, heldout_tracks, paired_nll, pattern_groups
 from torch_psf.fit import solve_linear_grad
 from torch_psf.pixint import fit_tracks_spline
 from torch_psf.spots import Tracks
@@ -104,3 +104,16 @@ def test_poisson_less_biased_than_gaussian_under_overdispersion():
     tr_g = float(rg['psf'].blur[0] + rg['psf'].blur[1])
     tr_p = float(rp['psf'].blur[0] + rp['psf'].blur[1])
     assert tr_p < tr_g, (tr_p, tr_g)
+
+
+def test_pattern_groups_native_order():
+    fr = torch.arange(12, device=DEV).reshape(2, 6)
+    g_int, ng_int = pattern_groups(fr, [[0, 2, 4], [1, 3, 5]])
+    assert ng_int == 2
+    assert g_int[0].tolist() == [0, 1, 0, 1, 0, 1]
+    assert g_int[1].tolist() == [0, 1, 0, 1, 0, 1]
+    g_blk, ng_blk = pattern_groups(fr, [[0, 1, 2], [3, 4, 5]])
+    assert ng_blk == 2
+    assert g_blk[0].tolist() == [0, 0, 0, 1, 1, 1]
+    g_4p, ng_4p = pattern_groups(torch.arange(8, device=DEV), [[0, 2, 4, 6], [1, 3, 5, 7]])
+    assert ng_4p == 2 and g_4p.tolist() == [0, 1, 0, 1, 0, 1, 0, 1]

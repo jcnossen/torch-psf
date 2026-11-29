@@ -12,7 +12,7 @@ from torch_psf.estimation.phase_diversity import (fit_phase_diversity, PDPatches
                                                   psf_otf, VectorialStack, CallableStack, spline_stack)
 from torch_psf.estimation.knots import (fit_zernike_knots, fit_pupil_knots, fit_free_knots, bead_theta, knot_loss,
                                     knot_gradient, vectorial_gradient, limit_fraction)
-from torch_psf.estimation.tracks import fit_tracks
+from torch_psf.estimation.tracks import fit_tracks, pattern_groups
 from torch_psf.estimation.heldout import (split_checkerboard, heldout_nll, compare_heldout, spot_deviance,
                                          heldout_tracks, paired_nll)
 from torch_psf.estimation.field_knots import fit_field_knots, tile_assign, localize_field, expected_field
