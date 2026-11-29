@@ -22,6 +22,24 @@ def _result(psf, report, history, data):
 from torch_psf.fit import solve_linear_grad, readnoise_variance
 
 
+def pattern_groups(frames, pattern_frames, mask=None):
+    """Map frame indices to illumination-pattern orientation groups directly from `pattern_frames`
+    (e.g. `[[0, 2, 4], [1, 3, 5]]` interleaved or `[[0, 1, 2], [3, 4, 5]]` blocked, or 4-phase / 3-axis).
+    No frame reordering needed. Returns `(groups [same shape as frames, long], ngroups)`."""
+    flat = [int(s) for grp in pattern_frames for s in grp]
+    period = len(flat)
+    if period == 0 or sorted(flat) != list(range(period)):
+        raise ValueError(f'pattern_frames must partition 0..P-1 without duplicates, got {pattern_frames!r}')
+    lut = torch.empty(period, dtype=torch.long, device=frames.device)
+    for g, grp in enumerate(pattern_frames):
+        for s in grp:
+            lut[int(s)] = g
+    groups = lut[frames.long() % period]
+    if mask is not None:
+        groups = torch.where(mask, groups, torch.zeros_like(groups))
+    return groups, len(pattern_frames)
+
+
 def fit_tracks(tracks, vectorial, readnoise_e=1.0, zmax_um=0.2, iters=600, warmup=100, focus_um=0.0, blur='none',
                groups=None, ngroups=1, group_psf_kwargs=None, extra_params=(), batch=2000, lr_xyz=0.03,
                lr_focus=0.005, lr_zernike=0.002, lr_blur=0.003, lr_extra=0.003, fix_zernike=False, fix_focus=False,
