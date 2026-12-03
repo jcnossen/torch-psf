@@ -45,7 +45,7 @@ def _grad_energy(f):
 
 @torch.no_grad()
 def reconstruct(G, mask, psf, var=None, os=4, Q=13, z_layers=(0.0,), focus=None, dz=0.0, D=None, l1=0.0,
-                smooth=0.0, iters=500, crop=True, verbose=False):
+                smooth=0.0, iters=500, crop=True, verbose=False, var_floor_rel=0.02):
     """PSF-aware SOFI reconstruction. G [Nd, H, W] cross-cumulants (CumulantAccumulator.result()['G']), mask, var
     (their variances, e.g. a smoothed block bootstrap; None = per-separation variance), psf: VectorialPSF (the
     estimate), D: the separations of G. l1: sparsity weight relative to the largest data gradient (0 .. ~0.1);
@@ -53,18 +53,13 @@ def reconstruct(G, mask, psf, var=None, os=4, Q=13, z_layers=(0.0,), focus=None,
     (cropped to the frame when crop) or the full map, rho, loss)."""
     if D is None:
         raise ValueError('pass D (the separations of G)')
+    from torch_psf.sofi.fit import cumulant_weights
     nz = len(z_layers)
     gp = GridPSF(psf, Q, os, z_layers, focus)
     h = gp.h(psf.zcoef.detach(), float(dz)).double()
     K = kernels(h, D)
     Nd, H, W = G.shape
-    Gh = torch.where(mask, G, torch.zeros_like(G)).double()
-    if var is None:
-        sc = torch.stack([Gh[k][mask[k]].var() for k in range(Nd)])
-        w = mask.double() / sc[:, None, None]
-    else:
-        w = torch.where(mask & torch.isfinite(var), 1.0 / var.clamp(min=1e-30), torch.zeros_like(var)).double()
-    w = w / w[mask].mean()
+    Gh, w, _ = cumulant_weights(G, mask, var, var_floor_rel=var_floor_rel)
     shape = (gp.Np, H + Q - 1, W + Q - 1)
     x = torch.rand(shape, device=G.device, dtype=torch.float64)
     for _ in range(30):

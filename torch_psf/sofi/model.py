@@ -27,9 +27,8 @@ class GridPSF:
         self.Np = len(ph)
         self.dev = dev
 
-    def h(self, zcoef=None, dz=0.0):
-        p = self.pos.clone()
-        p[:, 2] += dz
+    def h(self, zcoef=None, dz=0.0, dx=0.0, dy=0.0):
+        p = torch.stack([self.pos[:, 0] + dx, self.pos[:, 1] + dy, self.pos[:, 2] + dz], dim=-1)
         if zcoef is None:
             with torch.no_grad():
                 return self.psf.render(p, focus=self.focus)

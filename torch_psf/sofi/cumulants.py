@@ -45,6 +45,8 @@ def _shift(F, dy, dx, R):
 
 class CumulantAccumulator:
     def __init__(self, H, W, R=5, block=500, lag1=False, device='cuda', dtype=torch.float64):
+        if lag1 and block < 3:
+            raise ValueError('block must be >= 3 when lag1=True')
         self.H, self.W, self.R, self.block = H, W, int(R), block
         self.dev, self.dt = torch.device(device), dtype
         self.D = separations(R)
@@ -99,9 +101,10 @@ class CumulantAccumulator:
             ma, mb = self.a1 / self.n1, self.b1 / self.n1
             mbp = torch.nn.functional.pad(mb[None], (R, R, R, R))[0]
             L = torch.stack([self.l1[k] / self.n1 - ma * mbp[R + dy:R + dy + self.H, R + dx:R + dx + self.W]
-                             for k, (dy, dx) in enumerate(self.D1)])
+                             for k, (dy, dx) in enumerate(self.D1)]) * (self.n1 / (self.n1 - 1))
             m1 = valid_mask(self.H, self.W, self.D1, self.dev)
             blk['L1'] = torch.where(m1, L, torch.full_like(L, float('nan')))
+            blk['mask1'] = m1
         self.blocks.append(blk)
         self._prev = None
         self._reset()
@@ -119,7 +122,8 @@ class CumulantAccumulator:
         return self
 
     def finish(self):
-        if self.n >= 2:
+        min_n = 3 if self.D1 is not None else 2
+        if self.n >= min_n:
             self._close()
         return self
 
@@ -129,17 +133,27 @@ class CumulantAccumulator:
         w = torch.tensor([b['n'] for b in bl], device=self.dev, dtype=self.dt)
         w = w / w.sum()
         out = dict(n=sum(b['n'] for b in bl), D=self.D, mask=self.mask)
-        for k in ('mean', 'G', 'L1'):
+        if self.D1 is not None:
+            out['D1'] = self.D1
+        for k in ('mean', 'G'):
             if k in bl[0]:
                 out[k] = sum(wi * b[k] for wi, b in zip(w, bl))
+        if self.D1 is not None:
+            bl1 = [b for b in bl if 'L1' in b]
+            if bl1:
+                w1 = torch.tensor([b['n'] for b in bl1], device=self.dev, dtype=self.dt)
+                w1 = w1 / w1.sum()
+                out['L1'] = sum(wi * b['L1'] for wi, b in zip(w1, bl1))
+                out['mask1'] = bl1[0]['mask1']
         return out
 
     def bootstrap(self, nboot=200, generator=None, key='G'):
         """Block bootstrap replicates of result()[key]: [nboot, ...] (blocks resampled with replacement)."""
-        nb = len(self.blocks)
+        bl = [b for b in self.blocks if key in b]
+        nb = len(bl)
         g = generator or torch.Generator(device='cpu').manual_seed(0)
-        stack = torch.stack([b[key] for b in self.blocks])
-        w = torch.tensor([b['n'] for b in self.blocks], device=self.dev, dtype=self.dt)
+        stack = torch.stack([b[key] for b in bl])
+        w = torch.tensor([b['n'] for b in bl], device=self.dev, dtype=self.dt)
         out = []
         for _ in range(nboot):
             idx = torch.randint(nb, (nb,), generator=g).to(self.dev)
