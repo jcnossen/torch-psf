@@ -802,24 +802,19 @@ class IndexedSplines:
 
     This is not a PSF model. A SplinePSF is one model: one bank of knot volumes on one grid, organised along its
     spline_index axes (component, dipole, pattern angle, 4Pi phase / channel). IndexedSplines adds one more axis across
-    separate models: 'channel' for the channels of a ChannelsPSF (e.g. biplane), or 'tile' for the field tiles of a
-    TiledSplinePSF. evaluate(pos, member) takes a member index per emitter (and channel) and gathers every image from
-    the combined bank in one evaluate_splines call, instead of a Python loop with one render per model.
+    separate models: 'channel' for the channels of a ChannelsPSF (e.g. biplane), 'tile' for the field tiles of a
+    TiledSplinePSF, or 'angle' / 'psf' for multi-variant 4Pi spline banks.
 
     Only models on the identical grid can be stacked (compatible(): same roisize, oversampling, z grid, kernel,
-    integration, dtype and device). Callers check that first and otherwise keep their per-model loop, which gives the
-    same images, only slower.
+    integration, dtype and device).
 
     Attributes:
         spline   a shallow copy of the first member whose knots are the concatenated bank; only used for its grid and
                  evaluate_splines, never rendered as a model of its own.
         members  one view per input model (copy.copy) whose knots are a slice of that bank. They share its memory:
                  in-place changes to a member's knots change the bank, but assigning a new knots tensor to a member
-                 does not. The callers therefore replace their models with these views (ChannelsPSF.models,
-                 TiledSplinePSF._splines) and rebuild the IndexedSplines after .to().
+                 does not. Callers replace their models with these views (ChannelsPSF.models, TiledSplinePSF._splines).
         slices   each member's rows in the bank; starts: the first row of each member (a tensor).
-    Each member keeps its own pattern-angle volumes, default dipole response and component weights; evaluate applies
-    them per member.
     """
 
     @staticmethod
@@ -830,74 +825,119 @@ class IndexedSplines:
         keys = ('roisize', 'S', 'hz', 'z0', 'u0', 'nz', 'nv', 'xmax', 'kernel', 'integrated', 'dtype', 'dev')
         return all(all(getattr(m, k) == getattr(models[0], k) for k in keys) for m in models[1:])
 
-    def __init__(self, models, axis):
-        """models: compatible SplinePSF (compatible()); axis: the name of the new member axis ('channel' / 'tile')."""
+    def __init__(self, models, axis='member'):
+        """models: compatible SplinePSF (compatible()); axis: name of the new leading member axis."""
+        models = list(models)
+        if not self.compatible(models):
+            raise ValueError('IndexedSplines requires non-empty compatible SplinePSF models on the same grid')
+        self.axis = axis
         self.spline = copy.copy(models[0])
-        self.spline.knots = torch.cat([m.knots for m in models])       # the combined bank [sum of T_m, nz, nv, nu]
+        self.spline.knots = torch.cat([m.knots for m in models]).contiguous()
         self.members = []
         self.slices = []
         start = 0
         for m in models:
             view = copy.copy(m)
-            self.slices.append(slice(start, start + len(m.knots)))
-            view.knots = self.spline.knots[self.slices[-1]]
+            sl = slice(start, start + len(m.knots))
+            self.slices.append(sl)
+            view.knots = self.spline.knots[sl]
             self.members.append(view)
             start += len(m.knots)
         self.starts = self.spline.spline_index.new_tensor([0] + [len(m.knots) for m in models]).cumsum(0)[:-1]
-        # The bank's own spline_index: members with the same axes get the new member axis in front
-        # ([member, *axes], each member's indices shifted to its rows); otherwise a flat 'component' index of every row.
+        # Members with identical axes get the new member axis in front ([member, *axes]); else a flat 'component' index.
         if all(m.axes == models[0].axes and m.spline_index.shape == models[0].spline_index.shape for m in models):
             self.spline.axes = (axis, *models[0].axes)
-            self.spline.spline_index = torch.stack([start + m.spline_index for start, m in zip(self.starts, models)])
+            self.spline.spline_index = torch.stack([s + m.spline_index for s, m in zip(self.starts, models)]).contiguous()
         else:
             self.spline.axes = ('component',)
             self.spline.spline_index = torch.arange(len(self.spline.knots), device=self.spline.dev)
         self.spline._ordered = torch.equal(self.spline.spline_index.flatten(),
-                                          torch.arange(len(self.spline.knots), device=self.spline.dev))
+                                           torch.arange(len(self.spline.knots), device=self.spline.dev))
+
+    def __len__(self):
+        return len(self.members)
+
+    @property
+    def knots(self):
+        return self.spline.knots
+
+    @property
+    def axes(self):
+        return self.spline.axes
+
+    @property
+    def spline_index(self):
+        return self.spline.spline_index
+
+    @property
+    def device(self):
+        return self.spline.dev
+
+    @property
+    def dtype(self):
+        return self.spline.dtype
+
+    def to(self, device=None, dtype=None):
+        """Move the combined bank (and refresh all member views to keep sharing its storage)."""
+        self.spline.to(device=device, dtype=dtype)
+        self.starts = self.starts.to(self.spline.dev)
+        for view, sl in zip(self.members, self.slices):
+            view.knots = self.spline.knots[sl]
+            view.dev, view.dtype = self.spline.dev, self.spline.dtype
+            view.spline_index = view.spline_index.to(self.spline.dev)
+            if view.component_weights is not None:
+                view.component_weights = view.component_weights.to(self.spline.knots)
+            view._roi(view.roisize, view.xmax)
+        return self
+
+    def select(self, **axes):
+        """Slice/index self.spline_index by named axis (e.g. select(phase=0) or select(phase=slice(1, 3)))."""
+        unknown = set(axes) - set(self.axes)
+        if unknown:
+            raise KeyError(f'unknown axis {sorted(unknown)}; available axes: {self.axes}')
+        idx = tuple(axes.get(ax, slice(None)) for ax in self.axes)
+        return self.spline.spline_index[idx]
+
+    def evaluate_splines(self, pos, indices, grad=False, knots=None):
+        """Low-level batched evaluation on the combined bank (forwards directly to self.spline.evaluate_splines)."""
+        return self.spline.evaluate_splines(pos, indices, grad, knots)
 
     def evaluate(self, pos, member, grad=False, *, dipM=None, angle=None, basis=False):
         """Images of member[n, l] at pos[n, l]: pos [N, L, 3] (L = channels, or tile entries per emitter), member
         [N, L] indices into self.members. Returns [N, L, P, P] (with grad: images, d/dx, d/dy, d/dz). dipM: emission
         tensor [3, 3] or [N, 3, 3], contracted with each member's six dipole responses; basis=True: the six responses
-        [N, L, 6, P, P] uncontracted; angle: pattern angle, a scalar or one per emitter.
-
-        Each path below turns (member, that member's own spline_index / angle / dipole rows) into row numbers of the
-        combined bank and then makes a single evaluate_splines call."""
-        # 1) one pattern angle per emitter: each member's angle bank, its rows looked up per emitter
+        [N, L, 6, P, P] uncontracted; angle: pattern angle, a scalar or one per emitter."""
         if angle is not None and torch.as_tensor(angle).ndim:
-            from torch_psf.vectorial import angle_indices
-            dipole = basis or dipM is not None
-            volumes = [self.spline.knots[sl] for sl in self.slices]
-            selections, banks = zip(*(m._angle_bank(dipole, bank) for m, bank in zip(self.members, volumes)))
-            a = angle_indices(angle, min(m.n_angles for m in self.members), self.spline.dev)
-            if a.shape != (len(pos),):
-                raise ValueError('expected one angle per emitter')
-            # Members may have different numbers of angles or independent calibrated defaults.
-            direct = all(bank is v for bank, v in zip(banks, volumes))
-            bank = self.spline.knots if direct else torch.cat(banks)
-            lengths = [len(b) for b in banks]
-            starts = self.starts if direct else self.starts.new_tensor([0, *lengths[:-1]]).cumsum(0)
-            rows = [ids[a] + start for ids, start in zip(selections, starts)]
-            mapping = torch.stack(rows, 1)
-            n = torch.arange(len(pos), device=a.device)[:, None]
-            ids = mapping[n, member]
-            images = self.spline.evaluate_splines(pos.unsqueeze(-2) if dipole else pos, ids, grad, bank)
-            if dipM is None:
-                return images
-            return self._contract(images, pos, dipM, grad)
-
+            return self._eval_per_emitter_angle(pos, member, grad, dipM, angle, basis)
         members = self.members if angle is None else [m.for_angle(angle) for m in self.members]
-        # 2) plain images: one bank row per member when every member is a single volume; otherwise each member's
-        #    default response (e.g. its calibrated dipole mix) is built per member first
         if not basis and dipM is None:
-            if all(m.spline_index.numel() == 1 for m in members):
-                ids = self.starts + torch.stack([m.spline_index.reshape(()) for m in members])
-                return self.spline.evaluate_splines(pos, ids[member], grad)
-            bank = torch.stack([m.default_volume(self.spline.knots[sl]) for m, sl in zip(members, self.slices)])
-            return self.spline.evaluate_splines(pos, member, grad, bank)
+            return self._eval_plain(pos, member, grad, members)
+        return self._eval_dipole(pos, member, grad, members, dipM, basis)
 
-        # 3) dipole responses (basis, or contracted with dipM): the six rows of each member; a member with per-angle
-        #    dipole rows ([angles, 6]) and no angle given uses their mean over the angles
+    def _eval_per_emitter_angle(self, pos, member, grad, dipM, angle, basis):
+        from torch_psf.vectorial import angle_indices
+        dipole = basis or dipM is not None
+        volumes = [self.spline.knots[sl] for sl in self.slices]
+        selections, banks = zip(*(m._angle_bank(dipole, bank) for m, bank in zip(self.members, volumes)))
+        a = angle_indices(angle, min(m.n_angles for m in self.members), self.spline.dev)
+        if a.shape != (len(pos),):
+            raise ValueError('expected one angle per emitter')
+        direct = all(bank is v for bank, v in zip(banks, volumes))
+        bank = self.spline.knots if direct else torch.cat(banks)
+        starts = self.starts if direct else self.starts.new_tensor([0, *(len(b) for b in banks[:-1])]).cumsum(0)
+        mapping = torch.stack([ids[a] + start for ids, start in zip(selections, starts)], 1)
+        ids = mapping[torch.arange(len(pos), device=a.device)[:, None], member]
+        images = self.spline.evaluate_splines(pos.unsqueeze(-2) if dipole else pos, ids, grad, bank)
+        return images if dipM is None else self._contract(images, pos, dipM, grad)
+
+    def _eval_plain(self, pos, member, grad, members):
+        if all(m.spline_index.numel() == 1 for m in members):
+            ids = self.starts + torch.stack([m.spline_index.reshape(()) for m in members])
+            return self.spline.evaluate_splines(pos, ids[member], grad)
+        bank = torch.stack([m.default_volume(self.spline.knots[sl]) for m, sl in zip(members, self.slices)])
+        return self.spline.evaluate_splines(pos, member, grad, bank)
+
+    def _eval_dipole(self, pos, member, grad, members, dipM, basis):
         ids = [m._basis_indices() for m in members]
         if all(i.ndim == 1 for i in ids):
             bank = self.spline.knots
@@ -907,17 +947,14 @@ class IndexedSplines:
                               for sl, i in zip(self.slices, ids)])
             indices = torch.arange(len(bank), device=bank.device).reshape(-1, 6)
         images = self.spline.evaluate_splines(pos.unsqueeze(-2), indices[member], grad, bank)
-        if basis:
-            return images
-        return self._contract(images, pos, dipM, grad)
+        return images if basis else self._contract(images, pos, dipM, grad)
 
     def _contract(self, images, pos, dipM, grad):
         M = torch.as_tensor(dipM).to(self.spline.knots)
         if M.shape not in ((3, 3), (len(pos), 3, 3)):
             raise ValueError('dipM must have shape [3,3] or [N,3,3]')
         w = M_to_m6(M).reshape(-1, 1, 6, 1, 1)
-        def contract(v):
-            return (v * w).sum(2)
+        contract = lambda v: (v * w).sum(2)
         return tuple(contract(v) for v in images) if grad else contract(images)
 
 

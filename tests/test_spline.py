@@ -110,3 +110,37 @@ def test_to_device_is_in_place_for_every_model():
     assert spl.to(dev2) is spl and torch.allclose(spl.render(torch.tensor([[0.1, 0.0, 0.2]])), r0, atol=1e-6)
     for m in (GaussianPSF(11, device=DEV), AstigmaticGaussianPSF(11, device=DEV)):
         assert m.to(dev2) is m and m.render(torch.zeros(1, 3)).device.type == 'cpu'
+
+
+def test_indexed_splines_select_evaluate_and_to():
+    from torch_psf import IndexedSplines, SplinePSF
+    torch.manual_seed(0)
+    # Two 4Pi-style multi-axis SplinePSFs: axes=('phase', 'channel'), shape (3, 4)
+    shape = (12, 7, 26, 26)
+    s0 = SplinePSF(9, (-0.2, 0.2), oversample=2, dz_um=0.1, zpad=1, xy_limit=1.5, device=DEV,
+                   knots=torch.randn(*shape, device=DEV), axes=('phase', 'channel'),
+                   spline_index=torch.arange(12, device=DEV).reshape(3, 4))
+    s1 = SplinePSF(9, (-0.2, 0.2), oversample=2, dz_um=0.1, zpad=1, xy_limit=1.5, device=DEV,
+                   knots=torch.randn(*shape, device=DEV), axes=('phase', 'channel'),
+                   spline_index=torch.arange(12, device=DEV).reshape(3, 4))
+    bank = IndexedSplines([s0, s1], axis='angle')
+    assert len(bank) == 2
+    assert bank.axes == ('angle', 'phase', 'channel')
+    assert bank.spline_index.shape == (2, 3, 4)
+
+    pos = torch.tensor([[[0.15, -0.2, 0.05], [-0.1, 0.25, -0.05], [0.0, 0.1, 0.0], [0.2, 0.2, -0.1]]], device=DEV)
+    # Single-call evaluate_splines with named select() matches individual SplinePSF evaluations
+    idx_inc = bank.select(phase=slice(0, 1)).permute(0, 2, 1)  # [2, 4, 1]
+    v, gx, gy, gz = bank.evaluate_splines(pos[:, None, :, None, :], idx_inc[None], grad=True)
+    ref0 = s0.evaluate_splines(pos[:, :, None, :], s0.spline_index[0:1].T[None], grad=True)
+    ref1 = s1.evaluate_splines(pos[:, :, None, :], s1.spline_index[0:1].T[None], grad=True)
+    for got, r0, r1 in zip((v, gx, gy, gz), ref0, ref1):
+        assert torch.allclose(got[:, 0], r0, atol=1e-6)
+        assert torch.allclose(got[:, 1], r1, atol=1e-6)
+
+    # In-place .to('cpu') keeps member views sharing storage with bank.knots
+    assert bank.to('cpu') is bank
+    assert bank.device.type == 'cpu'
+    assert bank.members[1].knots.data_ptr() == bank.knots[12:].data_ptr()
+    v_cpu = bank.evaluate_splines(pos.cpu()[:, None, :, None, :], bank.select(phase=slice(0, 1)).permute(0, 2, 1)[None], grad=False)
+    assert torch.allclose(v_cpu, v.cpu(), atol=1e-6)

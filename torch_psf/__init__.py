@@ -36,7 +36,7 @@ from torch_psf.camera import Camera, photon_transfer
 from torch_psf.movie import open_movie
 from torch_psf.psf import PSF
 from torch_psf.vectorial import VectorialPSF
-from torch_psf.spline import SplinePSF, to_spline
+from torch_psf.spline import IndexedSplines, SplinePSF, to_spline
 from torch_psf.gaussian import GaussianPSF, AstigmaticGaussianPSF
 from torch_psf.multichannel import MultiChannelPSF, ChannelsPSF
 from torch_psf.fourpi import FourPiPSF, FourPiSplinePSF
