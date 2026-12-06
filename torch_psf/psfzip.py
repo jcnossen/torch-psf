@@ -313,7 +313,7 @@ def _rebuild_knots(meta, g, device=None):
     sp = src_psf.to_spline(roisize=g['roisize'], z_range=tuple(g['z_range']), oversample=g['oversample'],
                            dz_um=g['dz_um'], zpad=g['zpad'], xy_limit=g['xy_limit'],
                            kernel=kernel, integrated=integrated, dipole_components=g.get('dipole_components', False),
-                           backend=g.get('backend', 'sep' if integrated else 'conv'))
+                           backend=g.get('backend', 'sep'))
     return sp._stored_splines().detach().cpu().numpy().astype(np.float32)
 
 

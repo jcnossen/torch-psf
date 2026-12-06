@@ -447,7 +447,7 @@ class SplinePSF(PSF):
         if normalize:
             zs = zs / zs.sum((1, 2), keepdim=True)
         return cls(roisize, (z0, z0 + (nz - 1) * hz), oversample=1, dz_um=hz, zpad=0, xy_limit=xmax, device=zs.device,
-                   knots=zs.contiguous(), pixel_um=pixel_um, backend='conv')
+                   knots=zs.contiguous(), pixel_um=pixel_um, backend='sep')
 
     @property
     def has_dipole(self):
@@ -664,7 +664,7 @@ class SplinePSF(PSF):
             g['n_angles'] = self.n_angles
         if self.has_dipole:
             g['dipole_components'] = True
-        if self.backend != ('sep' if density else 'conv'):
+        if self.backend != 'sep':
             g['backend'] = self.backend
         return g
 
@@ -726,7 +726,7 @@ class SplinePSF(PSF):
                     device=device, knots=tables, knot_u0_px=g.get('u0_px'), knot_z0_um=g.get('z0_um'),
                     pixel_um=g.get('pixel_um') or (d.get('optics') or {}).get('pixel_um'),
                     kernel=kernel, integrated=density,
-                    backend=g.get('backend', 'sep' if density else 'conv'), axes=axes, spline_index=ids, angle=angle,
+                    backend=g.get('backend', 'sep'), axes=axes, spline_index=ids, angle=angle,
                     component_weights=weights)
         if model.nz != g.get('nz', model.nz) or model.c != g.get('c', model.c):
             raise ValueError('coefficient arrays do not match the stored grid')
@@ -1021,7 +1021,7 @@ def _tabulate(model, z_range=None, *, roisize=None, kernel=None, integrated=None
     if components not in (None, 'dipole', 'phase') or (components == 'phase' and not phase):
         raise ValueError('unknown spline components')
     dipole = dipole_components or components == 'dipole'
-    backend = backend or ('conv' if kernel == 'catmull' and value == 'pixel' else 'sep')   # catmull pixel-value splines: the old CubicSplinePSF evaluation
+    backend = backend or 'sep'
     grid = SplinePSF(P, zr, S, dz, pad, xl + int(value == 'density'), device=first.dev, pixel_um=first.pixel_um,
                      kernel=kernel, integrated=value == 'density', backend=backend, dtype=getattr(first, 'dtype', torch.float32))
     grid.xmax = min(xl, grid.xmax)

@@ -595,7 +595,7 @@ class FourPiSplinePSF(_CoupledChannels):
         self.spline = SplinePSF(self.P, self.z_range, self.S, self.hz, self.zpad, xl, device=self.dev,
                                knots=K, knot_u0_px=g.get('u0_px'), knot_z0_um=g.get('z0_um'),
                                pixel_um=self.pixel_um if density else None, kernel=kernel or ('bspline' if density else 'catmull'),
-                               integrated=density, backend=backend or ('sep' if density else 'conv'),
+                               integrated=density, backend=backend or 'sep',
                                axes=axes, spline_index=ids, component_weights=weights)
         C = K.shape[1]
         self.tau = (torch.full((C,), 1.0 / C) if tau is None else torch.as_tensor(tau, dtype=torch.float32)).to(self.dev)
