@@ -2,21 +2,35 @@
 temporal median), local maxima above a threshold times the noise, optional isolation and border rules.
 
 Coordinates: x = column, y = row, pixel centres at integers."""
+import math
 import torch
 import torch.nn.functional as Fn
 
 
-def gaussian_kernel(sigma, device, truncate=4.0):
-    x = torch.arange(-int(truncate * sigma), int(truncate * sigma) + 1, device=device, dtype=torch.float32)
+def gaussian_kernel(sigma, device, truncate=4.0, ceil=False, radius=None, dtype=torch.float32):
+    if radius is not None:
+        r = int(radius)
+    else:
+        r = int(math.ceil(truncate * sigma)) if ceil else int(truncate * sigma)
+    x = torch.arange(-r, r + 1, device=device, dtype=dtype)
     k = torch.exp(-x ** 2 / (2 * sigma * sigma))
     return k / k.sum()
 
 
-def blur(x, sigma):
-    """Separable Gaussian blur of frames [T, H, W] (zero padding)."""
-    k = gaussian_kernel(sigma, x.device)
-    x = Fn.conv2d(x[:, None], k[None, None, :, None], padding=(len(k) // 2, 0))
-    return Fn.conv2d(x, k[None, None, None, :], padding=(0, len(k) // 2))[:, 0]
+def blur(x, sigma, padding='zero', truncate=4.0, ceil=False, radius=None):
+    """Separable Gaussian blur of frames [T, H, W].
+    padding: 'zero' (default), 'replicate', or 'reflect'. Integer inputs are promoted to float32."""
+    if not x.is_floating_point():
+        x = x.float()
+    k = gaussian_kernel(sigma, x.device, truncate=truncate, ceil=ceil, radius=radius, dtype=x.dtype)
+    r = len(k) // 2
+    if padding == 'zero':
+        x = Fn.conv2d(x[:, None], k[None, None, :, None], padding=(r, 0))
+        return Fn.conv2d(x, k[None, None, None, :], padding=(0, r))[:, 0]
+    if padding in ('replicate', 'reflect'):
+        x = Fn.conv2d(Fn.pad(x[:, None], (r, r, 0, 0), mode=padding), k[None, None, None, :])
+        return Fn.conv2d(Fn.pad(x, (0, 0, r, r), mode=padding), k[None, None, :, None])[:, 0]
+    raise ValueError(f'unknown padding {padding!r}')
 
 
 def filter_frames(frames, sigma=(2.0, 6.0), median=False):

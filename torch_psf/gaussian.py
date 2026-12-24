@@ -175,3 +175,101 @@ def fit_gaussian_free_sigma(rois, sigma0, sigma_limits=(0.5, 2.5), iters=30, min
     crlb = torch.diagonal(torch.linalg.pinv(H), dim1=1, dim2=2).clamp(min=0).sqrt()
     chi2 = ((d.flatten(1) - mu) ** 2 / mu).sum(1) / (P * P)
     return th, crlb, chi2
+
+
+def elliptical_gaussian_model(roisize, smin=0.6, smax=4.5, sigma0=1.5):
+    """Pixel-integrated elliptical 2D Gaussian model for theta = (x, y, I, bg, sx, sy) on roisize x roisize ROIs.
+
+    Returns (model, clamp, init):
+      - model(th [N, 6]) -> (mu [N, P, P], J [N, 6, P, P])
+      - clamp(th [N, 6]) -> clamped th (in place)
+      - init(rois [N, P, P], bg0=None) -> initial theta0 [N, 6]
+    """
+    P = int(roisize)
+    s0 = (sigma0, sigma0) if not isinstance(sigma0, (tuple, list)) else sigma0
+    smin, smax = float(smin), float(smax)
+
+    def model(th):
+        o = torch.arange(P, device=th.device, dtype=th.dtype) - (P - 1) / 2
+        x, y, I, bg, sx, sy = th.unbind(1)
+        ex, dex, dsx = _axis(o, x, sx)
+        ey, dey, dsy = _axis(o, y, sy)
+        g = ey[:, :, None] * ex[:, None, :]
+        Ib = I[:, None, None]
+        J = torch.stack([
+            Ib * ey[:, :, None] * dex[:, None, :],
+            Ib * dey[:, :, None] * ex[:, None, :],
+            g,
+            torch.ones_like(g),
+            Ib * ey[:, :, None] * dsx[:, None, :],
+            Ib * dsy[:, :, None] * ex[:, None, :],
+        ], 1)
+        return Ib * g + bg[:, None, None], J
+
+    def clamp(th):
+        th[:, 0:2] = th[:, 0:2].clamp(-P / 2 + 1, P / 2 - 1)
+        th[:, 2] = th[:, 2].clamp(min=1.0)
+        th[:, 3] = th[:, 3].clamp(min=1e-3)
+        th[:, 4:6] = th[:, 4:6].clamp(smin, smax)
+        return th
+
+    def init(rois, bg0=None):
+        o = torch.arange(P, device=rois.device, dtype=rois.dtype) - (P - 1) / 2
+        edge = torch.cat([rois[:, 0], rois[:, -1], rois[:, :, 0], rois[:, :, -1]], 1)
+        bg = edge.median(1).values.clamp(min=0.01) if bg0 is None else bg0
+        s = (rois - bg[:, None, None]).clamp(min=0)
+        tot = s.sum((1, 2)).clamp(min=1)
+        cx = (s.sum(1) * o).sum(1) / tot
+        cy = (s.sum(2) * o).sum(1) / tot
+        return torch.stack([
+            cx.clamp(-1.5, 1.5), cy.clamp(-1.5, 1.5), tot * 1.1, bg,
+            torch.full_like(bg, float(s0[0])), torch.full_like(bg, float(s0[1])),
+        ], 1)
+
+    return model, clamp, init
+
+
+@torch.no_grad()
+def fit_gaussian_free_sigma_xy(rois, sigma0=1.5, sigma_limits=(0.6, 4.5), var=None, iters=60, dtype=None, lam0=1e-2):
+    """Elliptical pixel-integrated 2D Gaussian MLE with free (sx, sy) per ROI [N, P, P] (photons).
+
+    Fits theta = (x px, y px, photons, bg photons/px, sx px, sy px) under the Poisson (or shifted-Poisson with sCMOS
+    read-noise variance `var` in e^2) model via torch_psf.fit.lm_poisson.
+    Returns (theta [N, 6], crlb [N, 6], chi2 [N], deviance [N], loglik [N], mu [N, P, P]), where:
+      - chi2 = sum((d - mu)^2 / (mu + v)) (unnormalized sum over pixels)
+      - deviance = ll - ll_sat <= 0 (log-likelihood relative to the saturated model)
+      - loglik = sum((d + v) log(mu + v) - (mu + v))."""
+    from torch_psf.fit import lm_poisson, poisson_nll
+    dt = dtype if dtype is not None else (rois.dtype if torch.is_tensor(rois) and rois.is_floating_point() else torch.float32)
+    d = torch.as_tensor(rois, dtype=dt)
+    N, P = d.shape[0], d.shape[-1]
+    dev = d.device
+    if var is None:
+        var_t, v = None, 0.0
+    else:
+        var_t = torch.as_tensor(var, dtype=dt, device=dev) if torch.is_tensor(var) or hasattr(var, '__array__') else float(var)
+        v = var_t
+
+    if N == 0:
+        z6 = d.new_zeros(0, 6)
+        z0 = d.new_zeros(0)
+        return z6, z6, z0, z0, z0, d.new_zeros(0, P, P)
+
+    model, clamp, init = elliptical_gaussian_model(P, smin=sigma_limits[0], smax=sigma_limits[1], sigma0=sigma0)
+    th0 = init(d)
+    th, _ = lm_poisson(model, d, th0, var=var_t, clamp=clamp, iters=iters, lam0=lam0, mu_min=1e-6)
+    mu, J = model(th)
+    mv = (mu.clamp(min=1e-6) + v).flatten(1)
+    Jf = J.flatten(2)
+    Fi = torch.einsum('nap,nbp->nab', Jf / mv[:, None], Jf)
+    eye = torch.eye(6, dtype=dt, device=dev)
+    try:
+        cov = torch.linalg.inv(Fi + 1e-9 * eye)
+        crlb = torch.diagonal(cov, dim1=1, dim2=2).clamp(min=0).sqrt()
+    except RuntimeError:
+        crlb = torch.full_like(th, float('nan'))
+    ll = -poisson_nll(d, mu, var=var_t, mu_min=1e-6)
+    dd = (d + v).clamp(min=1e-6)
+    ll_sat = (dd * torch.log(dd) - dd).flatten(1).sum(1)
+    chi2 = (((d - mu) ** 2) / (mu.clamp(min=1e-6) + v)).flatten(1).sum(1)
+    return th, crlb, chi2, ll - ll_sat, ll, mu

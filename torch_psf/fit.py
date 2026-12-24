@@ -77,8 +77,9 @@ def lm_poisson(model_fn, d, th0, var=None, weight=None, clamp=None, fixed=(), it
         if fx:
             J[:, fx] = 0
         Jw = J if weight is None else J * weight[:, None]
-        mv = mu + v
-        gr = (Jw * ((d + v) / mv - 1)[:, None]).flatten(2).sum(2)
+        mv = (mu + v).clamp_min(mu_min)
+        dv = (d + v).clamp_min(0) if var is not None else d
+        gr = (Jw * (dv / mv - 1)[:, None]).flatten(2).sum(2)
         H = torch.einsum('nap,nbp->nab', Jw.flatten(2) / mv.flatten(1)[:, None], J.flatten(2))
         dg = torch.diagonal(H, dim1=1, dim2=2).clamp_min(1e-12)
         H = H + torch.diag_embed(dg * lam[:, None])
