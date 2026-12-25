@@ -289,6 +289,15 @@ class SplinePSF(PSF):
         s = fr[:, None] + 1 - m[None]
         return _dkernel(s, self.kernel) if deriv else _kernel(s, self.kernel)
 
+    def _knot_windows(self, K):
+        """Strided view [nk, nz - 3, nv - Lw + 1, nu - Lw + 1, 4, Lw, Lw] of contiguous knot bank K (no copy)."""
+        K4 = K.reshape(-1, self.nz, self.nv, self.nu)
+        nk, nz, nv, nu = K4.shape
+        Lw = self.Lw
+        st = K4.stride()
+        return K4.as_strided((nk, nz - 3, nv - Lw + 1, nu - Lw + 1, 4, Lw, Lw),
+                             (st[0], st[1], st[2], st[3], st[1], st[2], st[3]))
+
     def evaluate_splines(self, pos, indices, grad=False, knots=None):
         """Evaluate at broadcastable positions [...,3] and spline indices [...]."""
         K = self.knots if knots is None else knots
@@ -304,17 +313,21 @@ class SplinePSF(PSF):
                 base = base.narrow(dim, 0, 1)
         src = base.reshape(-1, 3).to(self.dtype)
         rows = torch.arange(len(src), device=src.device).reshape(base.shape[:-1]).expand(batch).reshape(-1)
-        fr_src = self._knot_coords(src)[0]
+        if len(rows) == 0:
+            empty = K.reshape(-1)[:0].reshape(shape)
+            return (empty,) * 4 if grad else empty
+        fr_src, i0_src = self._knot_coords(src)
         w_src = self._weights(fr_src, False)
         d_src = self._weights(fr_src, True) if grad else None
-        pos = pos.expand(*batch, 3).reshape(-1, 3)
         ids = indices.expand(batch).reshape(-1)
         chunk = max(1, self.chunk_elems // (4 * self.Lw ** 2))
+        K_use = K.contiguous()
+        Wv = None if K_use.requires_grad else self._knot_windows(K_use)
         parts = []
-        for p, i, r in zip(pos.split(chunk), ids.split(chunk), rows.split(chunk)):
+        for i, r in zip(ids.split(chunk), rows.split(chunk)):
             w = tuple(x[r] for x in w_src)
             d = None if d_src is None else tuple(x[r] for x in d_src)
-            parts.append(self._evaluate_block(p, i, grad, K, w, d))
+            parts.append(self._evaluate_block(None, i, grad, K_use, w, d, i0=i0_src[r], Wv=Wv))
         if grad:
             return tuple(torch.cat(deriv).reshape(shape) for deriv in zip(*parts))
         return torch.cat(parts).reshape(shape)
@@ -330,30 +343,39 @@ class SplinePSF(PSF):
         ix = torch.floor(t)
         return t - ix, ix.long() - 1
 
-    def _evaluate_block(self, pos, ids, grad, K, w=None, d=None):
+    def _evaluate_block(self, pos, ids, grad, K, w=None, d=None, i0=None, Wv=None):
         """w, d: precomputed (z, y, x) weights and derivative weights of these rows (evaluate_splines), else computed."""
-        N, P, S, Lw, T = len(pos), self.roisize, self.S, self.Lw, self.taps
+        N, P, S, Lw, T = len(ids), self.roisize, self.S, self.Lw, self.taps
         if N == 0:
             empty = K.reshape(-1)[:0].reshape(0, P, P)
             return (empty,) * 4 if grad else empty
-        fr, i0 = self._knot_coords(pos)
-        base = ((ids * self.nz + i0[:, 0]) * self.nv + i0[:, 1]) * self.nu + i0[:, 2]
-        index = (base[:, None] + self.pat).reshape(-1)
-        sub = K.reshape(-1).index_select(0, index).reshape(1, N * 4, Lw, Lw)
-        wz, wy, wx = self._weights(fr, False) if w is None else w
-        if grad and d is None:
-            d = self._weights(fr, True)
+        if i0 is None or w is None or (grad and d is None):
+            fr, i0_calc = self._knot_coords(pos)
+            if i0 is None:
+                i0 = i0_calc
+            wz, wy, wx = self._weights(fr, False) if w is None else w
+            if grad and d is None:
+                d = self._weights(fr, True)
+        else:
+            wz, wy, wx = w
+        if Wv is not None:
+            sub = Wv[ids, i0[:, 0], i0[:, 1], i0[:, 2]]
+        else:
+            base = ((ids * self.nz + i0[:, 0]) * self.nv + i0[:, 1]) * self.nu + i0[:, 2]
+            index = (base[:, None] + self.pat).reshape(-1)
+            sub = K.reshape(-1).index_select(0, index).reshape(N, 4, Lw, Lw)
         if self.backend == 'sep':
-            return self._render_sep(sub.view(N, 4, Lw, Lw), wz, wy, wx, d, grad)
+            return self._render_sep(sub, wz, wy, wx, d, grad)
+        sub_c = sub.reshape(1, N * 4, Lw, Lw)
         w = wz[:, :, None, None] * wy[:, None, :, None] * wx[:, None, None, :]
         if not grad:
-            return torch.nn.functional.conv2d(sub, w, groups=N, stride=S).view(N, P, P)
+            return torch.nn.functional.conv2d(sub_c, w, groups=N, stride=S).view(N, P, P)
         dz, dy, dx = d
         Wx = wz[:, :, None, None] * wy[:, None, :, None] * dx[:, None, None, :]
         Wy = wz[:, :, None, None] * dy[:, None, :, None] * wx[:, None, None, :]
         Wz = dz[:, :, None, None] * wy[:, None, :, None] * wx[:, None, None, :]
         Wt = torch.stack([w, Wx, Wy, Wz], 1).view(-1, 4, T, T)
-        r = torch.nn.functional.conv2d(sub, Wt, groups=N, stride=S).view(N, 4, P, P)
+        r = torch.nn.functional.conv2d(sub_c, Wt, groups=N, stride=S).view(N, 4, P, P)
         return r[:, 0], -S * r[:, 1], -S * r[:, 2], r[:, 3] / self.hz
 
     def _render_sep(self, sub, wz, wy, wx, d, grad):
